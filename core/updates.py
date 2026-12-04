@@ -116,11 +116,14 @@ def file_version(path: Path) -> str:
     return f"{ms >> 16}.{ms & 0xffff}.{ls >> 16}.{ls & 0xffff}"
 
 
+def _read_okww_manifest(root: Path) -> dict:
+    return json.loads((root / "data/apps/ok-ww/app.json").read_text("utf-8-sig"))
+
+
 def local_version(item: UpdateItem) -> str:
     root = item.executable.parent
     if item.key == "okww":
-        data = json.loads((root / "data/apps/ok-ww/app.json").read_text("utf-8-sig"))
-        return data.get("current_version", "")
+        return _read_okww_manifest(root).get("current_version", "")
     if item.key == "march7th":
         return (root / "assets/config/version.txt").read_text("utf-8-sig").strip()
     if item.key == "onedragon":
@@ -247,7 +250,7 @@ def check_item(item: UpdateItem, stop, log) -> UpdateItem:
         item.current = local_version(item)
         _stable_version(item.current)
         if item.key == "okww":
-            data = json.loads((item.executable.parent / "data/apps/ok-ww/app.json").read_text("utf-8-sig"))
+            data = _read_okww_manifest(item.executable.parent)
             profile = next(p for p in data["profiles"] if p["name"] == data["current_profile"])
             remote = profile["git_url"]
             parsed = urlparse(remote)
@@ -519,6 +522,7 @@ def update_item(item: UpdateItem, stop, log, timeout: int = 5400, progress=None)
         command = [str(root / "BetterGI.update.exe"), "-I", "--source", "cnb"]
     elif item.key == "okww":
         command = [str(item.executable), "-c", "start", "--auto-start", "false", "--update-method", "auto"]
+        timeout = min(timeout, 600)
     else:
         raise UpdateError("此工具尚未适配自动更新。")
     if not Path(command[0]).is_file():
@@ -535,6 +539,7 @@ def update_item(item: UpdateItem, stop, log, timeout: int = 5400, progress=None)
     stable_since = None
     log_position = 0
     log_pending = ""
+    okww_update_seen = False
     last_progress = time.monotonic()
     while time.monotonic() < deadline:
         if stop.wait(2):
@@ -543,12 +548,16 @@ def update_item(item: UpdateItem, stop, log, timeout: int = 5400, progress=None)
             output.seek(log_position)
             chunk = output.read(128 * 1024)
             log_position = output.tell()
+        okww_failure_logged = False
         if chunk:
             text = log_pending + chunk.decode("utf-8", errors="replace")
             lines = re.split(r"[\r\n]", text)
             log_pending = lines.pop()[-2000:]
             # 一些更新器只覆写当前行、不写换行，仍可显示其当前百分比。
             candidates = lines + ([log_pending] if log_pending else [])
+            okww_failure_logged = item.key == "okww" and any(
+                "Auto update for app 'ok-ww'" in line and "failed:" in line for line in lines
+            )
             matches = [(line, re.findall(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%", line)) for line in candidates]
             latest = next(((line, values[-1]) for line, values in reversed(matches) if values), None)
             if latest and 0 <= float(latest[1]) <= 100:
@@ -558,15 +567,37 @@ def update_item(item: UpdateItem, stop, log, timeout: int = 5400, progress=None)
         if time.monotonic() - last_progress >= 8:
             report_progress(progress, "原工具更新", message="正在等待原工具更新与版本确认；尚无新的百分比")
             last_progress = time.monotonic()
+        okww_state = None
         try:
-            current = local_version(item)
-            installed = _stable_version(current) >= _stable_version(item.latest)
+            if item.key == "okww":
+                manifest = _read_okww_manifest(root)
+                okww_state = manifest.get("update_state", "").casefold()
+                current = manifest.get("current_version", "")
+                installed = okww_state in {"idle", ""}
+            else:
+                current = local_version(item)
+                installed = True
+            installed = installed and _stable_version(current) >= _stable_version(item.latest)
         except (OSError, ValueError, UpdateError):
             installed = False
+        okww_update_seen = okww_update_seen or okww_state == "updating"
+        if okww_failure_logged or (okww_update_seen and okww_state == "failed"):
+            raise UpdateError(f"OK-WW 更新器报告失败，请查看 {output_path}")
         exit_code = process.poll()
-        if installed and (exit_code == 0 or item.key == "okww"):
-            stable_since = stable_since or time.monotonic()
+        if installed and (exit_code == 0 or item.key == "okww" and exit_code is None):
+            if stable_since is None:
+                stable_since = time.monotonic()
             if time.monotonic() - stable_since >= 5:
+                if item.key == "okww" and process.poll() is None:
+                    if stop.is_set():
+                        raise UpdateCancelled("已停止等待 OK-WW 更新。")
+                    # 更新状态已空闲，只结束本轮启动的更新器，释放单实例供队列使用。
+                    try:
+                        process.terminate()
+                        process.wait(timeout=10)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise UpdateError("OK-WW 已更新，但更新窗口未退出，请关闭后重试。") from exc
+                    log("OK-WW 更新窗口已关闭，队列可用配置的参数重新启动。")
                 item.current = current
                 item.status = "已是最新"
                 item.detail = "已重新读取本地版本确认更新。"

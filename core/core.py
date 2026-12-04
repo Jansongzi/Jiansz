@@ -1678,6 +1678,8 @@ class ScriptRunnerWorker(QObject):
                     "-File", str(executable), *args]
         if suffix == ".py":
             return [*self._python_for_child_script(), str(executable), *args]
+        if executable.name.casefold() == "ok-ww.exe" and not {"-a", "--auto-start"}.intersection(args):
+            args.extend(["--auto-start", "true"])
         return [str(executable), *args]
 
     def _is_process_name_running(self, process_name: str) -> bool:

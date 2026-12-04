@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import json
 import tempfile
 import unittest
@@ -130,6 +130,69 @@ class WebBridgeTests(unittest.TestCase):
             self.assertIsNone(bridge._prepared_update_ticket)
             bridge._is_running=False
             self.assertTrue(bridge.start_tasks({"skip_updates":True}).get("needPrepareUpdate"))
+
+    def test_retry_today_prepares_and_runs_only_enabled_tasks_without_success_today(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = self._configured_bridge(root)
+            filenames = ("BetterGI.exe", "MAA.exe", "ok-ww.exe", "m7a.exe", "OneDragon-RuntimeLauncher.exe")
+            tasks = [
+                TaskConfig.from_dict({"name": filename, "script_path": str(root / filename),
+                                      "enabled": index != 5}, index)
+                for index, filename in enumerate(filenames, 1)
+            ]
+            bridge._config.tasks = tasks
+            today = date.today()
+            yesterday = today - timedelta(days=1)
+            records = [
+                {"task_id": tasks[index].task_id, "time": f"{day} {clock}", "result": result}
+                for index, day, clock, result in (
+                    (0, today, "08:00:00", "success"),
+                    (0, today, "09:00:00", "failed"),
+                    (1, yesterday, "08:00:00", "success"),
+                    (2, today, "08:00:00", "unknown"),
+                )
+            ]
+            history = bridge._stats_manager.stats_dir / "session_fixture.json"
+            history.write_text(json.dumps(records), encoding="utf-8")
+            expected = list(filenames[1:4])
+            visible = bridge.updates_discover(True, True)["items"]
+            self.assertEqual([Path(item["executable"]).name for item in visible], expected)
+            payload = {"retry_today": True}
+            self.assertTrue(bridge.start_tasks(payload)["needPrepareUpdate"])
+
+            finished = threading.Event()
+            push = bridge._push_event
+
+            def capture(kind, data):
+                push(kind, data)
+                if kind == "update_done":
+                    finished.set()
+
+            def check(item, stop, log):
+                item.status = "已是最新"
+                return item
+
+            with patch.object(bridge, "_push_event", side_effect=capture), \
+                 patch("ui.web_backend.check_item", side_effect=check) as check_mock:
+                self.assertTrue(bridge.updates_start("prepare", None, True)["ok"])
+                self.assertTrue(finished.wait(3))
+            self.assertCountEqual([call.args[0].executable.name for call in check_mock.call_args_list], expected)
+            done = next(event["payload"] for event in bridge.drain_events() if event["type"] == "update_done")
+            self.assertTrue(done["ready"] and done["retryToday"])
+            self.assertNotEqual(bridge._prepared_update_ticket[0], bridge._launch_signature())
+            with patch("ui.web_backend.ScriptRunnerWorker") as worker:
+                self.assertTrue(bridge.start_tasks(payload)["ok"])
+                self.assertEqual([task.name for task in worker.call_args.kwargs["tasks"]], expected)
+                self.assertEqual([name for _, name in bridge._run_mail_context[2]], expected)
+
+            bridge._is_running = False
+            for task in tasks:
+                records.append({"task_id": task.task_id, "time": f"{today} 10:00:00", "result": "success"})
+            history.write_text(json.dumps(records), encoding="utf-8")
+            self.assertTrue(bridge.start_tasks(payload)["noTasks"])
+            self.assertTrue(bridge.updates_start("prepare", None, True)["noTasks"])
+            self.assertFalse(bridge._is_running)
 
     def test_cancelled_update_does_not_grant_launch_permission(self):
         with tempfile.TemporaryDirectory() as tmp:

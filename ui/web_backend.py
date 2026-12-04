@@ -666,13 +666,15 @@ class JianszWebBridge:
                 if not res.get("ok"):
                     return res
 
-            tasks = sorted(self._config.tasks, key=lambda t: t.order)
-            enabled_tasks = [t for t in tasks if t.enabled]
+            retry_today = isinstance(payload, dict) and payload.get("retry_today") is True
+            enabled_tasks = self._tasks_for_launch(retry_today)
             if not enabled_tasks:
+                if retry_today:
+                    return {"ok": True, "noTasks": True}
                 self._append_log("【提示】当前没有启用的任务，请在【任务调度】页面开启至少一个任务开关。")
                 return {"ok": False, "error": "当前没有启用的任务，请先在「任务调度」开启至少一个任务。"}
 
-            signature = self._launch_signature()
+            signature = self._launch_signature(enabled_tasks, retry_today=retry_today)
             ticket = self._prepared_update_ticket
             self._prepared_update_ticket = None
             verified = ticket and ticket[0] == signature and time.monotonic() - ticket[1] < 120
@@ -698,10 +700,11 @@ class JianszWebBridge:
         self._progress = {"current": 0, "total": len(enabled_tasks)}
         self._elapsed = 0
         self._push_event("runner", self._running_snapshot())
-        self._append_log(f"========== 调度流程启动，共 {len(enabled_tasks)} 个已启用任务 ==========")
+        launch_name = "执行今日未成功项目" if retry_today else "调度流程启动"
+        self._append_log(f"========== {launch_name}，共 {len(enabled_tasks)} 个已启用任务 ==========")
 
         worker = ScriptRunnerWorker(
-            tasks=tasks,
+            tasks=enabled_tasks,
             shutdown_after_done=self._config.shutdown_after_done,
             shutdown_delay_seconds=self._config.shutdown_delay_seconds,
             logger=self._file_logger,
@@ -916,14 +919,25 @@ class JianszWebBridge:
 
     # -------------------- 脚本更新器 --------------------
 
-    def _launch_signature(self) -> str:
-        return json.dumps([t.to_dict() for t in sorted(self._config.tasks, key=lambda t: t.order) if t.enabled],
-                          sort_keys=True, ensure_ascii=True)
+    def _tasks_for_launch(self, retry_today: bool):
+        tasks = sorted((task for task in self._config.tasks if task.enabled), key=lambda task: task.order)
+        if not retry_today:
+            return tasks
+        today = date.today().isoformat()
+        completed = {key for key, report in iter_script_reports(self._stats_manager.stats_dir, self._config.tasks)
+                     if report["result"] == "success" and report["time"][:10] == today}
+        return [task for task in tasks if task.task_id not in completed]
 
-    def updates_discover(self, only_enabled: bool = False) -> Dict[str, Any]:
+    def _launch_signature(self, tasks=None, *, retry_today: bool = False) -> str:
+        if tasks is None:
+            tasks = self._tasks_for_launch(retry_today)
+        day = date.today().isoformat() if retry_today else None
+        return json.dumps([day, [task.to_dict() for task in tasks]], sort_keys=True, ensure_ascii=True)
+
+    def updates_discover(self, only_enabled: bool = False, retry_today: bool = False) -> Dict[str, Any]:
         with self._lock:
             if not self._update_busy:
-                self._update_items = discover_items(self._config.tasks)
+                self._update_items = discover_items(self._tasks_for_launch(retry_today is True))
             return {"items": [self._serialize_update_item(i, item) for i, item in enumerate(self._update_items)],
                     "busy": self._update_busy}
 
@@ -942,19 +956,23 @@ class JianszWebBridge:
             "progress": getattr(item, "progress", None),
         }
 
-    def updates_start(self, mode: str, selected_indices: Optional[List[int]] = None) -> Dict[str, Any]:
-        return self._start_updates(mode, selected_indices)
+    def updates_start(self, mode: str, selected_indices: Optional[List[int]] = None,
+                      retry_today: bool = False) -> Dict[str, Any]:
+        return self._start_updates(mode, selected_indices, retry_today=mode == "prepare" and retry_today is True)
 
     def _start_updates(self, mode: str, selected_indices: Optional[List[int]] = None,
-                       *, agent_launch: bool = False) -> Dict[str, Any]:
+                       *, agent_launch: bool = False, retry_today: bool = False) -> Dict[str, Any]:
         if mode not in {"check", "prepare", "update"}:
             return {"ok": False, "error": "未知的更新操作。"}
         with self._lock:
             if self._update_busy or self._is_running or self._close_requested or self._shutdown_pending:
                 return {"ok": False, "error": "请等待当前任务、更新或关机操作结束。"}
-            signature = self._launch_signature()
             if mode == "prepare":
-                self._update_items = discover_items(self._config.tasks)
+                tasks = self._tasks_for_launch(retry_today)
+                if retry_today and not tasks:
+                    return {"ok": True, "noTasks": True}
+                signature = self._launch_signature(tasks, retry_today=retry_today)
+                self._update_items = discover_items(tasks)
                 indices = list(range(len(self._update_items)))
             else:
                 indices = (list(range(len(self._update_items))) if selected_indices is None else
@@ -970,6 +988,7 @@ class JianszWebBridge:
         self._push_event("update_busy", {
             "busy": True, "mode": mode,
             "agentLaunch": agent_launch,
+            "retryToday": retry_today,
             "items": [self._serialize_update_item(i, item) for i, item in enumerate(self._update_items)],
         })
 
@@ -1032,7 +1051,7 @@ class JianszWebBridge:
                 with self._lock:
                     ready = ready and not self._update_stop.is_set() and not self._close_requested
                     if mode == "prepare":
-                        ready = ready and signature == self._launch_signature()
+                        ready = ready and signature == self._launch_signature(retry_today=retry_today)
                 if mode == "prepare" and not ready and not self._update_stop.is_set():
                     checked_items = [self._update_items[index] for index, _ in selected]
                     lines = [f"{item.name}：{item.status}" for item in checked_items
@@ -1050,7 +1069,7 @@ class JianszWebBridge:
                 with self._lock:
                     ready = ready and not self._update_stop.is_set() and not self._close_requested
                     if mode == "prepare":
-                        ready = ready and signature == self._launch_signature()
+                        ready = ready and signature == self._launch_signature(retry_today=retry_today)
                         if ready:
                             self._prepared_update_ticket = (signature, time.monotonic())
                     self._update_busy = False
@@ -1061,6 +1080,7 @@ class JianszWebBridge:
                     self._push_event("update_done", {
                         "mode": mode, "ready": ready, "canceled": canceled,
                         "agentLaunch": agent_launch,
+                        "retryToday": retry_today,
                         "deferred": [item.name for _, item in selected if item.status == "沿用本地版本"],
                         "inAppUpdates": [f"{item.name} {item.latest}" for _, item in selected if item.status == MAA_UPDATE_IN_APP],
                         "unsupported": [item.name for _, item in selected if item.kind == "unsupported"],

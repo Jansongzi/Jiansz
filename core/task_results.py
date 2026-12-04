@@ -67,7 +67,10 @@ class TaskLogProbe:
 
     def _paths(self):
         try:
-            paths = self.root.glob(self.pattern)
+            patterns = [self.pattern]
+            if self.kind == "march7th":
+                patterns.append("userdata/logs/runs/*.json")
+            paths = (path for pattern in patterns for path in self.root.glob(pattern))
             return sorted(paths, key=_mtime)[-12:]
         except OSError:
             return []
@@ -107,6 +110,14 @@ class TaskLogProbe:
             completed = True if "500" in activity else (False if activity else None)
             # 上游仅在领取后发送 DailyPracticeCompleted，500/500 本身只代表满活跃度。
             claimed = True if re.search(r"每日实训已完成|每日实训奖励已领取|已领取全部实训奖励", text) else None
+            steps = data.get("steps")
+            daily_succeeded = isinstance(steps, list) and any(
+                isinstance(step, dict) and step.get("id") == "daily" and step.get("status") == "success"
+                for step in steps
+            )
+            # 新版在奖励已领取时不再打印领取消息，daily 步骤成功且活跃度满可确认本轮检查。
+            if completed and daily_succeeded:
+                claimed = True
             return daily_result(completed, claimed, log.name, pending=not data.get("ended_at"))
         lines = self._new_lines()
         if self.kind == "bettergi":
@@ -247,8 +258,7 @@ _MAA_CALLBACK = re.compile(
 
 
 def _maa(lines, pids):
-    daily_clicks = set()
-    daily_claims = set()
+    daily_states = {}
     source = ""
     for filename, line in lines:
         match = _MAA_CALLBACK.match(line)
@@ -259,6 +269,8 @@ def _maa(lines, pids):
             data = json.loads(body)
         except ValueError:
             continue
+        if not isinstance(data, dict):
+            continue
         task_id = data.get("taskid")
         uuid = data.get("uuid")
         if not isinstance(task_id, int) or not isinstance(uuid, str):
@@ -268,21 +280,31 @@ def _maa(lines, pids):
         if callback == "AllTasksCompleted":
             source = filename
             finished = data.get("finished_tasks")
-            if isinstance(finished, list) and any(
-                (*owner, completed_id) in daily_claims for completed_id in finished if isinstance(completed_id, int)
-            ):
-                return daily_result(True, True, filename)
+            if isinstance(finished, list):
+                states = [daily_states.get((*owner, completed_id)) for completed_id in finished
+                          if isinstance(completed_id, int)]
+                if "claimed" in states:
+                    return daily_result(True, True, filename)
+                if "checked" in states:
+                    return TaskResult("success", "每日奖励检查已完成 · 当前无可领取奖励", filename)
         elif data.get("taskchain") == "Award":
+            state = daily_states.get(key)
             if callback == "TaskChainStart":
-                daily_clicks.discard(key)
-                daily_claims.discard(key)
+                daily_states.pop(key, None)
             elif callback == "SubTaskCompleted":
                 details = data.get("details")
-                if (isinstance(details, dict) and details.get("task") == "ReceiveAward"
-                        and data.get("pre_task") in {"Award", "DailyTask"}):
-                    daily_clicks.add(key)
-            elif key in daily_clicks:
-                daily_claims.add(key)
+                if not isinstance(details, dict):
+                    continue
+                task = details.get("task")
+                if task == "ReceiveAward" and data.get("pre_task") in {"Award", "DailyTask"}:
+                    daily_states[key] = "clicked"
+                elif task == "DailyTask" and state != "clicked":
+                    daily_states[key] = "daily"
+                elif task == "WeeklyTask" and data.get("pre_task") == "DailyTask" and state == "daily":
+                    # DailyTask 优先寻找 ReceiveAward，无奖可领时才进入 WeeklyTask。
+                    daily_states[key] = "empty"
+            elif state in {"clicked", "empty"}:
+                daily_states[key] = "claimed" if state == "clicked" else "checked"
     return daily_result(source=source, pending=not source)
 
 

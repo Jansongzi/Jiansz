@@ -99,6 +99,56 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(events[-1]["phase"],"更新完成")
             self.assertEqual(item.status,"已是最新")
 
+    def test_okww_closes_its_updater_only_after_version_and_idle_state_are_confirmed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / "ok-ww.exe"
+            executable.touch()
+            item = UpdateItem("okww", "OK-WW", "script", executable, latest="v3.8.19", status="有更新")
+            process = Mock(poll=Mock(return_value=None))
+            manifest = root / "data/apps/ok-ww/app.json"
+            manifest.parent.mkdir(parents=True)
+            iterations = 0
+
+            def advance(seconds):
+                nonlocal iterations
+                iterations += 1
+                process.terminate.assert_not_called()
+                state = "updating" if iterations <= 3 else "idle"
+                manifest.write_text(json.dumps({"current_version": item.latest, "update_state": state,
+                                                "auto_start": False}), encoding="utf-8")
+                return False
+
+            clock = iter(range(0, 150, 3))
+            stop = Mock(wait=advance, is_set=Mock(return_value=False))
+            with patch("core.updates._assert_idle"), patch("core.updates.native_popen", return_value=process) as launch, \
+                 patch("core.updates.time.monotonic", side_effect=lambda: next(clock)), \
+                 patch.dict("os.environ", {"LOCALAPPDATA": str(root)}):
+                update_item(item, stop, Mock())
+            self.assertEqual(item.status, "已是最新")
+            self.assertGreater(iterations, 4)
+            self.assertFalse(json.loads(manifest.read_text(encoding="utf-8"))["auto_start"])
+            self.assertIn("--auto-start", launch.call_args.args[0])
+            process.terminate.assert_called_once()
+            process.wait.assert_called_once_with(timeout=10)
+
+    def test_okww_update_failure_returns_when_updater_records_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / "ok-ww.exe"
+            executable.touch()
+            item = UpdateItem("okww", "OK-WW", "script", executable, latest="v3.8.19", status="有更新")
+            process = Mock(poll=Mock(return_value=None))
+            states = [{"current_version": "v3.8.18", "update_state": state} for state in ("updating", "failed")]
+            stop = Mock(wait=Mock(return_value=False), is_set=Mock(return_value=False))
+            with patch("core.updates._assert_idle"), patch("core.updates.native_popen", return_value=process), \
+                 patch("core.updates._read_okww_manifest", side_effect=states), \
+                 patch.dict("os.environ", {"LOCALAPPDATA": str(root)}):
+                with self.assertRaisesRegex(UpdateError, "OK-WW 更新器报告失败"):
+                    update_item(item, stop, Mock())
+            self.assertEqual(stop.wait.call_count, 2)
+            process.terminate.assert_not_called()
+
     def test_cancelled_download_does_not_fall_back_to_another_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)

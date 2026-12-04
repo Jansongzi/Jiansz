@@ -106,6 +106,15 @@ class FlowRegressions(unittest.TestCase):
         subprocess.run(command, cwd=folder, check=True, timeout=10, capture_output=True)
         self.assertEqual((folder / "result.txt").read_text().strip(), "argument with spaces")
 
+    def test_okww_task_launch_enables_autostart_and_keeps_daily_arguments(self):
+        executable = self.root / "ok-ww.exe"
+        config = task(executable, use_args=True, args="-t 1 -e")
+        command = self.worker(config)._build_command(executable, config)
+        self.assertEqual(command, [str(executable), "-t", "1", "-e", "--auto-start", "true"])
+        config.args += " --auto-start false"
+        command = self.worker(config)._build_command(executable, config)
+        self.assertEqual(command, [str(executable), "-t", "1", "-e", "--auto-start", "false"])
+
     def test_powershell_task_uses_file_mode(self):
         script = self.root / "run daily.ps1"
         config = task(script, use_args=True, args='"argument with spaces"')

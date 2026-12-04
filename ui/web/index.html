@@ -141,7 +141,7 @@
                 <div class="dock-quick-pills">
                   <span class="policy-pill" title="已开启安全策略：启动一条龙前自动校验并更新脚本">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-                    <span>启动前必更</span>
+                    <span>已开启启动前更新</span>
                   </span>
                   <label class="chip-toggle" title="全部任务完成后自动安全关机">
                     <input type="checkbox" id="quickShutdownAfter" />
@@ -154,6 +154,8 @@
               <div class="dock-pipeline-row">
                 <span class="pipe-row-label">执行顺序</span>
                 <div class="pipeline-strip" id="pipelineStrip" title="点击跳转到任务调度"></div>
+                <button type="button" class="btn-subtle" id="btnRetryToday"
+                        title="仅执行已启用且今天没有成功记录的项目">执行今日未成功项目</button>
               </div>
             </div>
 

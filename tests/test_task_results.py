@@ -96,6 +96,51 @@ class TaskLogResultsTests(unittest.TestCase):
         self.assertEqual(probe.inspect({123}), daily_result(True, True, "fixture.log"))
         self.assertTrue(probe.inspect({222}).pending)
 
+    def test_march7th_migrated_logs_keep_run_identity_and_completed_daily_step(self):
+        probe = TaskLogProbe.capture(self.root / "March7th Assistant.exe")
+        started = datetime.now().astimezone().isoformat()
+        run = {"pid": 123, "started_at": started, "ended_at": started, "status": "failed",
+               "error": "EOFError", "steps": [{"id": "daily", "status": "success"}]}
+        self.file("userdata/logs/runs/current.json", json.dumps(run))
+        self.file("userdata/logs/runs/current.log", "每日实训活跃度 500/500\nEOFError\n")
+        self.assertEqual(probe.inspect({123}), daily_result(True, True, "current.log"))
+        self.assertEqual(probe.inspect({456}).status, "unknown")
+
+    def test_march7th_full_activity_without_successful_daily_step_needs_reward_evidence(self):
+        probe = TaskLogProbe.capture(self.root / "March7th Assistant.exe")
+        started = datetime.now().astimezone().isoformat()
+        self.file("userdata/logs/runs/current.log", "每日实训活跃度 500/500\n")
+        for steps in (None, [], [{"id": "daily", "status": "failed"}], [{"id": "reward", "status": "success"}]):
+            with self.subTest(steps=steps):
+                run = {"pid": 123, "started_at": started, "ended_at": started, "steps": steps}
+                self.file("userdata/logs/runs/current.json", json.dumps(run))
+                self.assertEqual(probe.inspect({123}), daily_result(True, source="current.log"))
+
+    def test_maa_completed_daily_check_with_no_claimable_reward(self):
+        from core.task_results import _maa
+        callbacks = [
+            ("TaskChainStart", {}),
+            ("SubTaskCompleted", {"details": {"task": "DailyTask"}, "pre_task": "Award"}),
+            ("SubTaskCompleted", {"details": {"task": "WeeklyTask"}, "pre_task": "DailyTask"}),
+            ("TaskChainCompleted", {}),
+            ("AllTasksCompleted", {"finished_tasks": [6]}),
+        ]
+        header = "[2026-12-04 12:27:53.435][INF][Px123][Tx456] Assistant::append_callback |"
+        def log(events):
+            return [("asst.log", f"{header} {callback} " + json.dumps(
+                dict(taskchain="Award", taskid=6, uuid="test", **fields),
+            )) for callback, fields in events]
+        verdict = _maa(log(callbacks), {123})
+        self.assertEqual(verdict.status, "success")
+        self.assertIn("无可领取奖励", verdict.evidence)
+        self.assertEqual(_maa(log(callbacks), {456}).status, "unknown")
+        # 仅进入周常页、未完成领取检查、旧任务 ID 均不能充当日常完成证据。
+        self.assertEqual(_maa(log([callbacks[0], *callbacks[2:]]), {123}).status, "unknown")
+        self.assertEqual(_maa(log(callbacks[:3] + callbacks[4:]), {123}).status, "unknown")
+        self.assertEqual(_maa(log(callbacks[:-1] + [
+            ("AllTasksCompleted", {"finished_tasks": [7]}),
+        ]), {123}).status, "unknown")
+
     def test_old_okww_success_does_not_carry_over_after_rotation(self):
         logs = "data/apps/ok-ww/working/logs/"
         old = "2026-11-14 INFO MainThread ok:ok-script init v3.8.1 pid=12\n"

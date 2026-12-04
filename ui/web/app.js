@@ -41,6 +41,7 @@
     updateItems: [],
     updateBusy: false,
     updateCanceling: false,
+    updateRetryToday: false,
     shutdownTimerId: null,
     shutdownRemaining: 0,
     dirtyConfig: false,
@@ -220,7 +221,7 @@
       else if (result === "unknown") counts.unknown += 1;
       else counts.pending += 1;
 
-      const dailyResult = report?.status?.startsWith("每日委托");
+      const dailyResult = /^(每日委托|每日奖励检查已完成)/.test(report?.status || "");
       const label = dailyResult ? ({success: "每日达成", failed: "每日目标未达成", unknown: "每日待确认"}[result]) : (REPORT_LABELS[result] || "今日待执行");
       const detail = report?.status || (result === "running"
         ? "脚本正在运行，结束后核对本轮日志。"
@@ -902,21 +903,23 @@
     }
   }
 
-  async function openUpdateModal(mode = "check") {
+  async function openUpdateModal(mode = "check", retryToday = false) {
     if (!state.api) return;
     if (state.updateBusy) { openModal("updateModal"); return; }
     state.updateMode = mode;
+    state.updateRetryToday = retryToday;
     $("updateModalTitle").textContent = mode === "prepare" ? "启动前检查脚本更新" : "脚本与工具版本管理";
     $("updateModalHint").textContent =
       mode === "prepare"
-        ? "正在扫描并检查所有已启用任务对应的脚本，就绪后自动开始一条龙。"
+        ? (retryToday ? "正在检查今日未成功项目的脚本更新，就绪后自动执行。"
+                      : "正在扫描并检查所有已启用任务对应的脚本，就绪后自动开始一条龙。")
         : "勾选需要检查或更新的脚本程序。";
     $("updateLogBox").innerHTML = "";
     $("updateTableBody").innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">正在扫描本地脚本…</td></tr>`;
     showUpdateProgress(null, {phase:"检查版本",message:"正在读取启用脚本版本"});
     openModal("updateModal");
 
-    const res = await state.api.updates_discover(mode === "prepare");
+    const res = await state.api.updates_discover(mode === "prepare", retryToday);
     state.updateItems = res?.items || [];
     renderUpdateTable();
     if (res?.busy) { setUpdateBusy(true); return; }
@@ -944,8 +947,15 @@
     state.updateMode = mode;
     state.updateCanceling = false;
     setUpdateBusy(true);
-    const res = await state.api.updates_start(mode, indices);
-    if (!res?.ok) { setUpdateBusy(false); showToast(res?.error || "更新启动失败", "error"); }
+    const res = await state.api.updates_start(mode, indices, mode === "prepare" && state.updateRetryToday);
+    if (res?.noTasks) {
+      setUpdateBusy(false);
+      closeModal("updateModal");
+      showToast("今天没有需要执行的已启用项目");
+    } else if (!res?.ok) {
+      setUpdateBusy(false);
+      showToast(res?.error || "更新启动失败", "error");
+    }
   }
 
   function progressText(progress) {
@@ -1080,7 +1090,7 @@
 
   // -------------------- 任务启动流程 --------------------
 
-  async function startTasksFlow(skipUpdates = false) {
+  async function startTasksFlow(skipUpdates = false, retryToday = false) {
     cancelAutoStartCountdown();
     if (!state.api || !state.config) return;
     if (state.runner.isRunning) {
@@ -1089,8 +1099,12 @@
     }
     const payload = collectCurrentConfigPayload();
     if (state.updateBusy) { openModal("updateModal"); return; }
-    const res = await state.api.start_tasks({ ...payload, skip_updates: skipUpdates });
-    if (res?.needPrepareUpdate) { await openUpdateModal("prepare"); return; }
+    const res = await state.api.start_tasks({ ...payload, skip_updates: skipUpdates, retry_today: retryToday });
+    if (res?.noTasks) {
+      showToast("今天没有需要执行的已启用项目");
+      return;
+    }
+    if (res?.needPrepareUpdate) { await openUpdateModal("prepare", retryToday); return; }
     if (!res?.ok) {
       showToast(res?.error || "启动任务失败", "error");
       return;
@@ -1143,7 +1157,10 @@
         }
         break;
       case "update_busy":
-        if (payload?.busy) cancelAutoStartCountdown();
+        if (payload?.busy) {
+          cancelAutoStartCountdown();
+          state.updateRetryToday = Boolean(payload.retryToday);
+        }
         if (payload?.agentLaunch) {
           state.updateMode = "prepare";
           state.updateCanceling = false;
@@ -1204,7 +1221,7 @@
             closeModal("updateModal");
             const skipped = payload.unsupported || [];
             showToast(updateMessages || (skipped.length ? `已完成可用的版本检查，未适配：${skipped.join("、")}` : "脚本更新检查完成，开始执行任务"), "ok");
-            if (!payload.agentLaunch) startTasksFlow(true);
+            if (!payload.agentLaunch) startTasksFlow(true, Boolean(payload.retryToday));
           } else {
             $("updateModalHint").textContent = "脚本未全部就绪，任务尚未启动。请查看原因后点击“重试检查并更新”。";
           }
@@ -1278,6 +1295,7 @@
     $("btnConfirmScriptCatalog")?.addEventListener("click", () => openScriptCatalog(true));
     $("pipelineStrip")?.addEventListener("click", () => switchPage("tasks"));
     $("btnStartTasks")?.addEventListener("click", () => startTasksFlow(false));
+    $("btnRetryToday")?.addEventListener("click", () => startTasksFlow(false, true));
     $("btnTasksStart")?.addEventListener("click", () => {
       switchPage("dashboard");
       startTasksFlow(false);
